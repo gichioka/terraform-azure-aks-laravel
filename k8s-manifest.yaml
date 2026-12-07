@@ -1,0 +1,167 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: laravel-workload-identity-sa
+  namespace: default
+  annotations:
+    azure.workload.identity/client-id: "86c16ba8-7c04-4d27-bd44-806305cc2d43"
+---
+apiVersion: secrets-store.csi.x-k8s.io/v1
+kind: SecretProviderClass
+metadata:
+  name: azure-kv-laravel-db
+  namespace: default
+spec:
+  provider: azure
+  secretObjects:
+    - secretName: laravel-vault-secrets
+      type: Opaque
+      data:
+        - objectName: mysql-admin-password
+          key: DB_PASSWORD
+        - objectName: laravel-app-key
+          key: APP_KEY
+  parameters:
+    usePodIdentity: "false"
+    useVMManagedIdentity: "false"
+    clientID: "86c16ba8-7c04-4d27-bd44-806305cc2d43"
+    keyvaultName: "kv-akslaravel-glider"
+    tenantId: "207f22bf-38d4-4f92-99aa-68ea65e63002"
+    cloudName: ""
+    objects: |
+      array:
+        - |
+          objectName: mysql-admin-password
+          objectType: secret
+        - |
+          objectName: laravel-app-key
+          objectType: secret
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: laravel-config
+  namespace: default
+data:
+  APP_ENV: "production"
+  APP_DEBUG: "false"
+  DB_CONNECTION: "mysql"
+  DB_HOST: "mysql-glider.mysql.database.azure.com"
+  DB_PORT: "3306"
+  DB_DATABASE: "laravel"
+  DB_USERNAME: "laravel"
+  OTEL_SDK_DISABLED: "true"
+  MYSQL_ATTR_SSL_CA: "/etc/ssl/certs/ca-certificates.crt"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: laravel-migration
+  namespace: default
+spec:
+  template:
+    metadata:
+      labels:
+        azure.workload.identity/use: "true"
+    spec:
+      serviceAccountName: laravel-workload-identity-sa
+      restartPolicy: OnFailure
+      containers:
+        - name: migrate
+          image: myappacr817263.azurecr.io/myapp-app:latest
+          command: ["php", "artisan", "migrate", "--force"]
+          envFrom:
+            - configMapRef:
+                name: laravel-config
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: laravel-vault-secrets
+                  key: DB_PASSWORD
+            - name: APP_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: laravel-vault-secrets
+                  key: APP_KEY
+          volumeMounts:
+            - name: secrets-store
+              mountPath: "/mnt/secrets-store"
+              readOnly: true
+      volumes:
+        - name: secrets-store
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: "azure-kv-laravel-db"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: laravel-app
+  namespace: default
+  labels:
+    app: laravel
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: laravel
+  template:
+    metadata:
+      labels:
+        app: laravel
+        azure.workload.identity/use: "true"
+    spec:
+      serviceAccountName: laravel-workload-identity-sa
+      containers:
+        - name: laravel
+          image: myappacr817263.azurecr.io/myapp-app:latest
+          ports:
+            - containerPort: 8000
+          envFrom:
+            - configMapRef:
+                name: laravel-config
+          env:
+            - name: DB_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: laravel-vault-secrets
+                  key: DB_PASSWORD
+            - name: APP_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: laravel-vault-secrets
+                  key: APP_KEY
+          volumeMounts:
+            - name: secrets-store
+              mountPath: "/mnt/secrets-store"
+              readOnly: true
+          resources:
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+            requests:
+              cpu: "200m"
+              memory: "256Mi"
+      volumes:
+        - name: secrets-store
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: "azure-kv-laravel-db"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: laravel-service
+  namespace: default
+spec:
+  type: LoadBalancer
+  selector:
+    app: laravel
+  ports:
+    - port: 80
+      targetPort: 8000
